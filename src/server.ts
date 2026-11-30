@@ -33,7 +33,14 @@ export const SUPPORTED_PROTOCOL_VERSIONS = [
 ];
 
 const INSTRUCTIONS = [
-  "Read-only access to the user's UWaterloo Learn, Piazza, and Crowdmark accounts.",
+  "Access to the user's UWaterloo Learn and Crowdmark accounts, plus read-only Piazza.",
+  "",
+  "Read tools do not change the account. Write tools act as the signed-in user and are named",
+  "for the action: submit_dropbox, post_discussion, post_discussion_reply, mark_content_read.",
+  "Each write is refused unless confirm is exactly true. Do not pass confirm=true unless the",
+  "user has explicitly asked for that action.",
+  "",
+  "Piazza stays read-only. There is no Piazza post tool.",
   "",
   "Learn and Piazza are separate integrations. Use list_courses for Learn and",
   "piazza_list_courses for Piazza; never reuse one service's course identifier in the other.",

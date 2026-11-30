@@ -22,8 +22,8 @@ import { CURRENT_PROTOCOL_VERSION } from "../config.js";
  * revisions add fields rather than remove them, so an old pin silently loses data instead of
  * failing. `versions()` below reads the live list.
  */
-const LP_VERSION = "1.62"; // Learning Platform: users, enrollments, org units
-const LE_VERSION = "1.96"; // Learning Environment: grades, content, assignments, news
+const LP_VERSION = "1.64"; // Learning Platform: users, enrollments, org units, alerts
+const LE_VERSION = "1.100"; // Learning Environment: grades, content, assignments, news
 
 export interface D2LConfig {
   /** Base URL of the Brightspace instance, e.g. https://learn.uwaterloo.ca */
@@ -84,6 +84,9 @@ export class D2LSignedOutError extends D2LError {
 }
 
 export class D2LAuthError extends D2LError {
+  /** Start of D2L's response body, so a live-session refusal can be quoted as-is. */
+  body = "";
+
   constructor(url: string, status: number, setupUrl?: string) {
     super(
       [
@@ -99,6 +102,33 @@ export class D2LAuthError extends D2LError {
     );
     this.name = "D2LAuthError";
   }
+}
+
+/**
+ * D2L refused one route while the session itself is demonstrably alive.
+ *
+ * Brightspace answers 401/403 both for a dead cookie and for a route this user may not use.
+ * Telling them to sign in again in the second case sends them to fix a session that works.
+ */
+export class D2LRouteRefusedError extends D2LError {
+  constructor(url: string, status: number, user: string, body: string) {
+    super(
+      [
+        `D2L refused this request (HTTP ${status}), but the session is alive — signed in as ${user}.`,
+        "Signing in again will not help: D2L is refusing this particular route, not the session.",
+        `Route: ${url}`,
+        body ? `D2L said: ${body}` : "D2L sent no explanation.",
+      ].join("\n"),
+      status,
+      url,
+    );
+    this.name = "D2LRouteRefusedError";
+  }
+}
+
+async function bodySnippet(response: Response): Promise<string> {
+  const text = await response.text().catch(() => "");
+  return text.replace(/\s+/g, " ").trim().slice(0, 300);
 }
 
 /**
@@ -273,13 +303,18 @@ export class D2LClient {
       signal: AbortSignal.timeout(20_000),
     });
 
-    if (response.status === 401) throw new D2LAuthError(url, response.status, this.config.setupUrl);
+    if (response.status === 401) {
+      const err = new D2LAuthError(url, response.status, this.config.setupUrl);
+      err.body = await bodySnippet(response);
+      throw err;
+    }
 
     // A 403 usually means the session is fine but the caller lacks a permission — Brightspace
     // answers instructor-only routes that way and names the permission in the body. Calling
     // that an expired cookie sends the user off to re-authenticate a session that works.
     if (response.status === 403) {
-      const named = /"detail"\s*:\s*"([^"]+)"/.exec(await response.text().catch(() => ""))?.[1];
+      const body = await bodySnippet(response);
+      const named = /"detail"\s*:\s*"([^"]+)"/.exec(body)?.[1];
       if (named) {
         throw new D2LError(
           `Not permitted: ${named} This route is usually restricted to instructors.`,
@@ -287,7 +322,9 @@ export class D2LClient {
           url,
         );
       }
-      throw new D2LAuthError(url, response.status, this.config.setupUrl);
+      const err = new D2LAuthError(url, response.status, this.config.setupUrl);
+      err.body = body;
+      throw err;
     }
 
     if (response.status >= 300 && response.status < 400) {
@@ -347,12 +384,36 @@ export class D2LClient {
               Authorization: `Bearer ${bearer}`,
             },
           });
-        } catch {
-          throw err; // report the original failure, which is the more informative one
+        } catch (bearerErr) {
+          throw await this.explainRefusal(err, bearerErr);
         }
       }
-      throw err;
+      throw await this.explainRefusal(err);
     }
+  }
+
+  /**
+   * Decides whether an auth failure really means the session is dead.
+   *
+   * whoami is called with `request` rather than `api`, so a dead session cannot recurse back
+   * into this method. If whoami still answers, the route itself was refused.
+   */
+  private async explainRefusal(err: unknown, bearerErr?: unknown): Promise<unknown> {
+    if (!(err instanceof D2LAuthError)) return err;
+    let user: WhoAmIUser;
+    try {
+      user = await this.request<WhoAmIUser>(`/d2l/api/lp/${LP_VERSION}/users/whoami`);
+    } catch {
+      return err;
+    }
+    const name = `${user.FirstName ?? ""} ${user.LastName ?? ""}`.trim() || String(user.Identifier);
+    const bearerNote =
+      bearerErr instanceof D2LError
+        ? ` [bearer retry: HTTP ${bearerErr.status}${
+            bearerErr instanceof D2LAuthError && bearerErr.body ? ` ${bearerErr.body}` : ""
+          }]`
+        : "";
+    return new D2LRouteRefusedError(err.url, err.status, name, `${err.body}${bearerNote}`.trim());
   }
 
   /**
@@ -533,6 +594,24 @@ export class D2LClient {
       throw new D2LAuthError(currentUrl, response.status, this.config.setupUrl);
     }
     return body;
+  }
+
+  /**
+   * A non-GET Learning Environment call.
+   *
+   * Brightspace rejects mutations that omit the XSRF token, and the token is not known until
+   * it has been fetched. This loads it first and sends it with the write.
+   */
+  leMutate<T>(path: string, init: RequestInit & { method: string }): Promise<T> {
+    return this.getXsrfToken().then((csrf) =>
+      this.le<T>(path, {
+        ...init,
+        headers: {
+          ...((init.headers as Record<string, string> | undefined) ?? {}),
+          "X-Csrf-Token": csrf,
+        },
+      }),
+    );
   }
 
   /** Learning Platform route (users, enrollments, org units). */

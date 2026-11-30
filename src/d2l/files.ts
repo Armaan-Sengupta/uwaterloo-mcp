@@ -10,8 +10,9 @@
  * anything scanned; handing over the PDF lets a client that understands PDFs use all of it.
  */
 
-import { D2LClient } from "./client.js";
+import { D2LClient, D2LError } from "./client.js";
 import { fileNameFromPath } from "./coursePaths.js";
+import { readHistoryPage } from "./submissionHistoryPage.js";
 
 /** Beyond this the base64 payload would be too large to return in one response. */
 const MAX_BYTES = 20 * 1024 * 1024;
@@ -199,11 +200,38 @@ export async function getSubmissionFile(
   submissionId: number,
   fileId: number,
 ): Promise<CourseFile> {
-  return getFile(
-    client,
-    submissionFilePath(courseId, folderId, submissionId, fileId),
-    `submission-${submissionId}-file-${fileId}`,
-  );
+  try {
+    return await getFile(
+      client,
+      submissionFilePath(courseId, folderId, submissionId, fileId),
+      `submission-${submissionId}-file-${fileId}`,
+    );
+  } catch (err) {
+    // Closed folders refuse the API; the View History page still links every submitted file.
+    if (!(err instanceof D2LError) || (err.status !== 401 && err.status !== 403)) throw err;
+    const page = await readHistoryPage(client, courseId, folderId).catch(() => null);
+    const file = page?.submissions
+      .find((submission) => submission.id === submissionId)
+      ?.files.find((candidate) => candidate.id === fileId);
+    if (!file?.href) throw err;
+    const path = file.href.replace(/^https?:\/\/[^/]+/i, "");
+    return getFile(client, path, file.name);
+  }
+}
+
+/** Instructor feedback attachment on a dropbox folder, downloaded as the signed-in student. */
+export async function getFeedbackAttachment(
+  client: D2LClient,
+  courseId: number,
+  folderId: number,
+  entityType: "User" | "Group",
+  entityId: number,
+  fileId: number,
+): Promise<CourseFile> {
+  const path =
+    `/d2l/api/le/${D2LClient.pinnedVersions.le}/${courseId}/dropbox/folders/${folderId}` +
+    `/feedback/${entityType}/${entityId}/attachments/${fileId}`;
+  return getFile(client, path, `feedback-${fileId}`);
 }
 
 /** The same file as `streamCourseFile`, read into memory for returning in one response. */

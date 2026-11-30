@@ -107,20 +107,36 @@ export async function findRubricPreviews(
 export async function fetchRubricDefinition(
   client: D2LClient,
   pageUrl: string,
+  strict = false,
 ): Promise<RubricDefinition | null> {
-  const html = await client.fetchText(pageUrl).catch(() => "");
-  if (!html) return null;
+  const fail = (why: string): null => {
+    if (strict) throw new Error(`Rubric could not be read from ${pageUrl}: ${why}`);
+    return null;
+  };
+  let fetchError = "";
+  const html = await client.fetchText(pageUrl).catch((err: unknown) => {
+    fetchError = err instanceof Error ? err.message : String(err);
+    return "";
+  });
+  if (!html) return fail(fetchError || "the page was empty");
 
+  const flat = html.split("\\/").join("/");
   const rubricHref = /https:\/\/[a-z0-9-]+\.rubrics\.api\.brightspace\.com\/organizations\/\d+\/\d+/i
-    .exec(html.split("\\/").join("/"))?.[0];
-  if (!rubricHref || !isAllowedBrightspaceApiUrl(rubricHref, client.host)) return null;
+    .exec(flat)?.[0];
+  if (!rubricHref || !isAllowedBrightspaceApiUrl(rubricHref, client.host)) {
+    return fail(
+      rubricHref
+        ? "the rubric service URL is not on an allowed Brightspace host"
+        : "no rubrics.api.brightspace.com link on the page",
+    );
+  }
 
   const bearer = await client.getBearerToken();
   const get = (url: string): Promise<SirenEntity | null> =>
     fetchBrightspaceJson<SirenEntity>(url, client.host, bearer);
 
   const root = await get(rubricHref);
-  if (!root) return null;
+  if (!root) return fail(`the rubrics service did not return ${rubricHref}`);
 
   const groupsHref = linkHref(root, "criteria-groups");
   const groups = groupsHref ? await readGroups(get, groupsHref) : [];
@@ -222,5 +238,37 @@ export function activityRubricPage(courseId: number, folderId: number): string {
 
 /** The preview page for a rubric whose id is already known. */
 export function rubricPreviewPath(courseId: number, rubricId: number): string {
-  return `${PREVIEW_PATH}?ou=${courseId}&rubricId=${rubricId}`;
+  // Without originTool, preview.d2l answers 400; quicklinks land on it with originTool=quicklinks.
+  return `${PREVIEW_PATH}?ou=${courseId}&rubricId=${rubricId}&originTool=quicklinks`;
+}
+
+/** The course's Rubrics tool (Resources → Rubrics), which lists every rubric students can see. */
+export function courseRubricListPath(courseId: number): string {
+  return `/d2l/lp/rubrics/list.d2l?ou=${courseId}`;
+}
+
+/** Rubric ids printed on the course Rubrics page, including ones no assignment links yet. */
+export function parseCourseRubricIds(html: string): number[] {
+  const flat = html.split("\\/").join("/").replace(/&amp;/g, "&");
+  const ids = new Set<number>();
+  for (const match of flat.matchAll(/rubricId["']?\s*[=:,]\s*["']?(\d+)/gi)) {
+    ids.add(Number(match[1]));
+  }
+  for (const match of flat.matchAll(/PreviewRubric\(\s*(?:&#39;|&#x27;|['"])(\d+)(?:&#39;|&#x27;|['"])/g)) {
+    ids.add(Number(match[1]));
+  }
+  return [...ids];
+}
+
+export async function listCourseRubricIds(client: D2LClient, courseId: number): Promise<number[]> {
+  const path = courseRubricListPath(courseId);
+  const html = await client.fetchText(path);
+  const ids = parseCourseRubricIds(html);
+  if (ids.length === 0) {
+    const title = /<title>([^<]*)/i.exec(html)?.[1]?.trim() ?? "none";
+    throw new Error(
+      `The course Rubrics page (${path}) listed no rubric ids. Page title: ${title}.`,
+    );
+  }
+  return ids;
 }

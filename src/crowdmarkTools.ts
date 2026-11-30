@@ -1,6 +1,7 @@
 /**
- * Read-only Crowdmark MCP tools (`crowdmark_list_courses`, `crowdmark_list_assessments`,
- * `crowdmark_get_grades`, `crowdmark_list_groups`).
+ * Crowdmark MCP tools. Every request is a GET against the allowlisted Crowdmark host.
+ * `crowdmark_get_question_scores` and `crowdmark_get_annotated_pdf` read the student's
+ * own results; they do not submit or annotate anything.
  */
 
 import type { McpServer } from "@modelcontextprotocol/server";
@@ -13,6 +14,8 @@ export const CROWDMARK_TOOL_NAMES = [
   "crowdmark_list_courses",
   "crowdmark_list_assessments",
   "crowdmark_get_grades",
+  "crowdmark_get_question_scores",
+  "crowdmark_get_annotated_pdf",
   "crowdmark_list_groups",
 ] as const;
 
@@ -185,6 +188,71 @@ export function registerCrowdmarkTools(server: McpServer, config: Config): void 
         return {
           content: [{ type: "text", text: lines.join("\n") }],
           structuredContent: { groups },
+        };
+      }),
+  );
+
+  server.registerTool(
+    "crowdmark_get_question_scores",
+    {
+      title: "Get Crowdmark per-question scores",
+      description:
+        "Reads the signed-in student's per-question Crowdmark scores for one assessment (GET /api/v2). Does not submit or change anything.",
+      inputSchema: {
+        assessmentId: z.string().trim().min(1).describe("Crowdmark assessment ID from crowdmark_list_assessments"),
+      },
+      annotations: readOnly,
+    },
+    async ({ assessmentId }) =>
+      withCrowdmark(config, async (client) => {
+        const questions = await client.getQuestionScores(assessmentId);
+        if (questions.length === 0) {
+          return {
+            content: [{ type: "text", text: "No per-question scores were visible for that assessment." }],
+            structuredContent: { assessmentId, questions },
+          };
+        }
+        const lines = questions.map((question) => {
+          const label = question.label ?? question.questionId;
+          const score =
+            question.score !== null && question.maxPoints !== null
+              ? `${question.score}/${question.maxPoints}`
+              : question.score !== null
+                ? String(question.score)
+                : "not scored";
+          return `${label}: ${score}${question.comment ? ` — ${question.comment}` : ""}`;
+        });
+        return {
+          content: [{ type: "text", text: lines.join("\n") }],
+          structuredContent: { assessmentId, questions },
+        };
+      }),
+  );
+
+  server.registerTool(
+    "crowdmark_get_annotated_pdf",
+    {
+      title: "Download a Crowdmark annotated PDF",
+      description:
+        "Downloads the signed-in student's annotated Crowdmark results PDF when the assessment exposes one. GET only, and only from the configured Crowdmark host. Returns base64.",
+      inputSchema: {
+        assessmentId: z.string().trim().min(1).describe("Crowdmark assessment ID"),
+      },
+      annotations: readOnly,
+    },
+    async ({ assessmentId }) =>
+      withCrowdmark(config, async (client) => {
+        const file = await client.downloadAnnotatedPdf(assessmentId);
+        return {
+          content: [
+            {
+              type: "text",
+              text: file.blob
+                ? `${file.fileName} (${file.bytes} bytes) from ${file.sourcePath}`
+                : (file.note ?? "Annotated PDF could not be inlined."),
+            },
+          ],
+          structuredContent: { assessmentId, file },
         };
       }),
   );

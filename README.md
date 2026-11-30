@@ -2,7 +2,7 @@
 
 Connect your **UWaterloo Learn**, **Piazza**, and **Crowdmark** accounts to **Claude**, **ChatGPT**, and **Claude Code**.
 
-Strictly **read-only**: reads course materials, announcements, grades, assignments, dropbox receipts, due-date changes, quizzes, Crowdmark assessments/grades/groups, and Piazza discussions. Never submits coursework, posts discussions, edits grades, or sends email.
+Reads course materials, announcements, grades, assignments, quizzes, calendar events, content progress, checklists, surveys, the locker, Brightspace alerts, Crowdmark results, and Piazza discussions. Piazza stays read-only. Learn writes (`submit_dropbox`, `post_discussion`, `post_discussion_reply`, `mark_content_read`) act as the signed-in user and do nothing unless `confirm` is exactly `true`. The published Brightspace API has no student email inbox or classic pager, so those are not implemented; `list_alerts` reads the alerts feed instead.
 
 Originally created by [Zayd Syed (`syed-zayd/uwaterloo-mcp`)](https://github.com/syed-zayd/uwaterloo-mcp) under the MIT License.
 
@@ -14,7 +14,7 @@ This hardened fork is designed for private single-tenant self-hosting:
 
 - **Loopback bind by default**: `docker-compose.yml` publishes `127.0.0.1:8787:8787` (never `0.0.0.0:8787` on the host) and the server defaults `HOST=127.0.0.1`. Expose externally only through TLS-terminating tunnels/reverse proxies (`cloudflared`, Tailscale Serve, Caddy, nginx) with `MCP_PUBLIC_URL` configured.
 - **No localhost auth bypass**: Every management and keep-alive route (`/setup`, `/setup/duo-passcode`, `/api/keep-alive`, `/calendar.ics`, `/mcp`) requires your `MCP_AUTH_TOKEN` (or its signed `uwmcp_setup` device cookie, or `CRON_SECRET` for `/api/keep-alive`) unless you explicitly opt out with `MCP_ALLOW_UNAUTHENTICATED=true`.
-- **Encrypted local session storage by default**: `.session.enc` is encrypted with AES-256-GCM and `0600` file permissions using `SESSION_ENCRYPTION_KEY` (when set, recommended) or `MCP_AUTH_TOKEN`. Vercel Blob is optional and only used when explicitly configured (fail-closed `private` access only).
+- **Encrypted local session storage by default**: `.session.enc` is encrypted with AES-256-GCM and `0600` file permissions using `SESSION_ENCRYPTION_KEY` (when set, recommended) or `MCP_AUTH_TOKEN`. A self-hosted laptop keeps that file. Optional Upstash Redis or Vercel Blob, when their env vars are set, store the same ciphertext. Blob stays fail-closed `private` access only.
 - **Minimal credential retention**: "Remember credentials" on `/setup` is unchecked by default. WatIAM credentials are dropped immediately if rejected (`invalid_credentials`).
 - **Strict host allowlists & SSRF guards**: D2L requests, redirects, QuickLinks, page links, Brightspace Rubric Siren bearer tokens, Crowdmark requests, and OAuth CIMD metadata fetches validate origins and block internal/private/metadata IPs.
 
@@ -92,9 +92,9 @@ Export upcoming LEARN deadlines in standard RFC 5545 iCalendar format (no Google
 
 ---
 
-## Crowdmark Setup (Read-Only)
+## Crowdmark Setup (GET only)
 
-Crowdmark support is strictly read-only (`crowdmark_list_courses`, `crowdmark_list_assessments`, `crowdmark_get_grades`, `crowdmark_list_groups`) and restricted to `app.crowdmark.com` / `crowdmark.com`:
+Crowdmark requests are GET-only (`crowdmark_list_courses`, `crowdmark_list_assessments`, `crowdmark_get_grades`, `crowdmark_get_question_scores`, `crowdmark_get_annotated_pdf`, `crowdmark_list_groups`) and restricted to `app.crowdmark.com` / `crowdmark.com`:
 
 1. Sign in to `https://app.crowdmark.com` in your browser.
 2. Copy the `Cookie` request header from DevTools and paste it into the **Crowdmark (Read-Only)** card on `/setup` (or set `CROWDMARK_COOKIE` in `.env`).
@@ -127,18 +127,24 @@ claude mcp add uwaterloo http://127.0.0.1:8787/mcp --header "Authorization: Bear
 
 ## Available Tools
 
-### Learn
-- **Courses & Upcoming**: `list_courses`, `get_upcoming`, `get_due_date_changes`, `export_due_dates_ics`, `get_announcements`, `get_classlist`, `list_groups`
-- **Grades & Rubrics**: `get_grades`, `get_rubric`, `get_rubric_definition`
+### Learn (read)
+- **Courses & Upcoming**: `list_courses`, `get_upcoming`, `get_due_date_changes`, `export_due_dates_ics`, `list_calendar_events`, `get_announcements`, `list_alerts`, `get_classlist`, `list_groups`
+- **Grades & Rubrics**: `get_grades`, `get_rubric`, `get_rubric_definition`, `get_feedback_file`
 - **Assignments & Receipts**: `list_assignments`, `get_submissions`, `get_dropbox_receipts`, `get_submission_file`, `get_submission_file_url`
-- **Course Content & Files**: `get_course_content`, `get_file`, `get_file_url`, `list_page_links`, `resolve_link`
-- **Discussions & Quizzes**: `list_discussions`, `list_discussion_posts`, `get_discussion_thread`, `get_quiz_attempts`
+- **Course Content & Files**: `get_course_content`, `get_content_progress`, `get_file`, `get_file_url`, `list_page_links`, `get_page`, `resolve_link`, `list_locker`, `get_locker_file`
+- **Discussions, Quizzes, Checklists, Surveys**: `list_discussions`, `list_discussion_posts`, `get_discussion_thread`, `list_quizzes`, `get_quiz_attempts`, `list_checklists`, `list_surveys`
 
-### Piazza
+### Learn (writes — act as the signed-in user, require `confirm=true`)
+- `submit_dropbox` — upload files to an assignment folder
+- `post_discussion` — new discussion post
+- `post_discussion_reply` — reply to a discussion post
+- `mark_content_read` — mark a content topic complete
+
+### Piazza (unchanged, read-only)
 - `piazza_list_courses`, `piazza_list_folders`, `piazza_search_posts`, `piazza_get_posts`
 
-### Crowdmark (Read-Only)
-- `crowdmark_list_courses`, `crowdmark_list_assessments`, `crowdmark_get_grades`, `crowdmark_list_groups`
+### Crowdmark (GET only)
+- `crowdmark_list_courses`, `crowdmark_list_assessments`, `crowdmark_get_grades`, `crowdmark_get_question_scores`, `crowdmark_get_annotated_pdf`, `crowdmark_list_groups`
 
 ---
 
