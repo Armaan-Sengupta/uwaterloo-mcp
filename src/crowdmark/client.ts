@@ -6,6 +6,7 @@
  */
 
 import { CROWDMARK_ALLOWED_HOSTS } from "../config.js";
+import { annotatedPdfCandidates, extractQuestionScores, type QuestionScore } from "./scores.js";
 
 export interface CrowdmarkConfig {
   host: string;
@@ -483,6 +484,114 @@ export class CrowdmarkClient {
         members: memberNamesFromRel.length > 0 ? memberNamesFromRel : inlineMembers,
       };
     });
+  }
+
+  async getQuestionScores(assessmentId: string): Promise<QuestionScore[]> {
+    const id = encodeURIComponent(assessmentId);
+    const detailed = await this.getJson(
+      `/api/v2/assessments/${id}?include=questions,questions.responses,responses,responses.scores,scores,booklets`,
+    );
+    const fromDetail = extractQuestionScores(detailed);
+    if (fromDetail.length > 0) return fromDetail;
+    try {
+      const questions = await this.getJson(`/api/v2/assessments/${id}/questions`);
+      return extractQuestionScores(questions);
+    } catch (err) {
+      if (err instanceof CrowdmarkError && err.status === 404) return fromDetail;
+      throw err;
+    }
+  }
+
+  /**
+   * Downloads the student's annotated results PDF when Crowdmark exposes one.
+   *
+   * Still a GET, and still confined to the Crowdmark host. Candidates come from the assessment
+   * document, then a short list of booklet and assessment PDF paths.
+   */
+  async downloadAnnotatedPdf(assessmentId: string): Promise<{
+    fileName: string;
+    mimeType: string;
+    bytes: number;
+    blob: string | null;
+    sourcePath: string;
+    note?: string;
+  }> {
+    const id = encodeURIComponent(assessmentId);
+    let payload: unknown = null;
+    try {
+      payload = await this.getJson(
+        `/api/v2/assessments/${id}?include=questions,booklets,responses`,
+      );
+    } catch (err) {
+      if (!(err instanceof CrowdmarkError) || err.status !== 404) throw err;
+    }
+    const candidates = [
+      ...(payload ? annotatedPdfCandidates(payload, this.host) : []),
+      `/api/v2/assessments/${id}/pdf`,
+      `/api/v2/assessments/${id}/results.pdf`,
+    ];
+    let lastError = "Crowdmark did not expose an annotated PDF for this assessment.";
+    for (const path of [...new Set(candidates)].slice(0, 8)) {
+      try {
+        const file = await this.getBytes(path);
+        const type = file.contentType.toLowerCase();
+        if (type.includes("html") || type.includes("json")) continue;
+        const tooBig = file.bytes.byteLength > 20 * 1024 * 1024;
+        return {
+          fileName: file.fileName || `crowdmark-${assessmentId}.pdf`,
+          mimeType: file.contentType || "application/pdf",
+          bytes: file.bytes.byteLength,
+          blob: tooBig ? null : file.bytes.toString("base64"),
+          sourcePath: path,
+          note: tooBig ? "Annotated PDF is over 20 MB and was not inlined." : undefined,
+        };
+      } catch (err) {
+        lastError = err instanceof Error ? err.message : String(err);
+      }
+    }
+    throw new CrowdmarkError(lastError, 404);
+  }
+
+  /** GET bytes from the allowlisted Crowdmark host. Never follows a cross-origin redirect. */
+  async getBytes(path: string): Promise<{ bytes: Buffer; contentType: string; fileName: string }> {
+    if (!this.config.cookie.trim()) throw new CrowdmarkSignedOutError(this.config.setupUrl);
+    let currentUrl = resolveCrowdmarkUrl(this.host, path);
+    let response: Response | undefined;
+    for (let hops = 0; hops < 4; hops++) {
+      response = await this.fetchImpl(currentUrl, {
+        method: "GET",
+        headers: { Cookie: this.config.cookie, Accept: "application/pdf, application/octet-stream, */*" },
+        redirect: "manual",
+        signal: AbortSignal.timeout(30_000),
+      });
+      if (response.status >= 300 && response.status < 400) {
+        const location = response.headers.get("location") ?? "";
+        await response.body?.cancel().catch(() => {});
+        if (!location || /sign[-_]?in|login/i.test(location)) {
+          throw new CrowdmarkAuthError(response.status, this.config.setupUrl, currentUrl);
+        }
+        currentUrl = resolveCrowdmarkUrl(this.host, new URL(location, currentUrl).toString());
+        continue;
+      }
+      break;
+    }
+    if (!response || (response.status >= 300 && response.status < 400)) {
+      throw new CrowdmarkError("Too many redirects from Crowdmark.", 502, currentUrl);
+    }
+    if (response.status === 401 || response.status === 403) {
+      throw new CrowdmarkAuthError(response.status, this.config.setupUrl, currentUrl);
+    }
+    if (!response.ok) {
+      throw new CrowdmarkError(`Crowdmark returned HTTP ${response.status}.`, response.status, currentUrl);
+    }
+    const bytes = Buffer.from(await response.arrayBuffer());
+    const disposition = response.headers.get("content-disposition") ?? "";
+    const fileName = /filename="([^"]+)"/i.exec(disposition)?.[1] ?? "";
+    return {
+      bytes,
+      contentType: (response.headers.get("content-type") ?? "").split(";")[0]?.trim() ?? "",
+      fileName,
+    };
   }
 }
 

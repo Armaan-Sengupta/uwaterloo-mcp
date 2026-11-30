@@ -350,7 +350,7 @@ export function setupPage(state: PageState): string {
           <button type="submit" class="secondary">Disconnect Crowdmark</button>
         </form>
       `
-          : `<p class="desc">Optional: paste your <code>app.crowdmark.com</code> Cookie header from DevTools to enable read-only Crowdmark courses, assessments, grades, and groups tools.</p>`
+          : `<p class="desc">Optional: paste your <code>app.crowdmark.com</code> Cookie header from DevTools to enable GET-only Crowdmark courses, assessments, grades, per-question scores, annotated PDFs, and groups.</p>`
       }
       <form method="POST">
         <input type="hidden" name="token" value="${token}">

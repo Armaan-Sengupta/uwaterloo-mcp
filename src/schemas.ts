@@ -715,3 +715,28 @@ export const exportDueDatesIcsOutput = z.object({
   subscriptionUrl: z.string().nullable(),
   failures: z.array(z.string()),
 });
+
+export const getPageOutput = z.object({
+  url: z.string(),
+  title: z.string().nullable(),
+  text: z.string(),
+  textLength: z.number(),
+  textOffset: z.number(),
+  textTruncated: z.boolean(),
+  links: z.array(
+    z.object({
+      text: z.string(),
+      href: z.string().nullable(),
+      onclick: z.string().nullable(),
+    }),
+  ),
+  frames: z.array(z.string()),
+  forms: z.array(
+    z.object({
+      action: z.string().nullable(),
+      method: z.string(),
+      fields: z.array(z.string()),
+    }),
+  ),
+  scriptUrls: z.array(z.string()),
+});

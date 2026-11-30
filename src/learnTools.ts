@@ -60,12 +60,14 @@ import { calendarToken, generateDueDatesIcs } from "./d2l/ics.js";
 import { sessionStore, syncSession } from "./sessionStore.js";
 import { resolveQuickLink } from "./d2l/quicklinks.js";
 import { listPageLinks, type PageLink } from "./d2l/pageLinks.js";
+import { readPage } from "./d2l/page.js";
 import { getAssignmentFeedback, type AssignmentFeedback } from "./d2l/feedback.js";
 import { getRubricsForGradeItem, type GradedRubric } from "./d2l/rubrics.js";
 import {
   activityRubricPage,
   fetchRubricDefinition,
   findRubricPreviews,
+  listCourseRubricIds,
   rubricPreviewPath,
   type RubricDefinition,
 } from "./d2l/rubricDefinitions.js";
@@ -76,6 +78,7 @@ import {
   signSubmissionFileToken,
 } from "./fileUrls.js";
 import { formatDate, text, truncate } from "./d2l/format.js";
+import { registerLearnActions } from "./learnActions.js";
 import {
   getAnnouncementsOutput,
   getClasslistOutput,
@@ -87,6 +90,7 @@ import {
   getGroupOutput,
   getQuizAttemptsOutput,
   getRubricOutput,
+  getPageOutput,
   listPageLinksOutput,
   rubricDefinitionOutput,
   resolveLinkOutput,
@@ -132,10 +136,24 @@ const COURSE_TOOL_NAMES = [
   "get_course_content",
   "resolve_link",
   "list_page_links",
+  "get_page",
   "get_file",
   "get_file_url",
   "get_quiz_attempts",
   "get_classlist",
+  "list_quizzes",
+  "list_calendar_events",
+  "get_content_progress",
+  "list_checklists",
+  "list_surveys",
+  "list_locker",
+  "get_locker_file",
+  "get_feedback_file",
+  "list_alerts",
+  "submit_dropbox",
+  "post_discussion",
+  "post_discussion_reply",
+  "mark_content_read",
   "list_groups",
   "get_group",
   "list_discussions",
@@ -224,6 +242,7 @@ export function registerLearnTools(
   registerContent(server, client, course);
   registerResolveLink(server, client, course);
   registerPageLinks(server, client, course);
+  registerGetPage(server, client);
   registerGetFile(server, client, course);
   registerGetFileUrl(server, client, course, config);
   registerQuizAttempts(server, client, course);
@@ -235,6 +254,7 @@ export function registerLearnTools(
   registerDropboxReceipts(server, client, course);
   registerDueDateChanges(server, client, config);
   registerExportDueDatesIcs(server, client, config);
+  registerLearnActions(server, client, course);
 }
 
 // ------------------------------------------------------- get_rubric_definition
@@ -253,7 +273,8 @@ function registerRubricDefinition(
         "descriptor for each level — what the work has to do to earn full marks. Use it " +
         "before writing or submitting, to see what is actually being scored. This is the " +
         "rubric itself; get_rubric is for one already filled in on marked work. Name the " +
-        "assignment, or pass rubric_id if you already have one.",
+        "assignment, pass rubric_id, or pass only the course to read every rubric on the " +
+        "course Rubrics page, including rubrics no assignment links to.",
       inputSchema: z.object({
         course: courseArg,
         assignment: z
@@ -272,20 +293,18 @@ function registerRubricDefinition(
       guardStructured<z.infer<typeof rubricDefinitionOutput>>(async () => {
         const target = await course(reference);
 
-        if (assignment === undefined && rubric_id === undefined) {
-          throw new Error(
-            "Name the assignment whose rubric you want, or pass rubric_id. Assignment names " +
-              "and ids come from list_assignments.",
-          );
-        }
-
         let activityName: string | null = null;
         let pages: string[];
+        let strict = rubric_id !== undefined;
 
         if (rubric_id !== undefined) {
           pages = [rubricPreviewPath(target.id, rubric_id)];
+        } else if (assignment === undefined) {
+          const ids = await listCourseRubricIds(client, target.id);
+          pages = ids.map((id) => rubricPreviewPath(target.id, id));
+          strict = true;
         } else {
-          const folder = await resolveDropboxFolder(client, target.id, assignment as string);
+          const folder = await resolveDropboxFolder(client, target.id, assignment);
           activityName = folder.Name;
           // The submission page is where Brightspace links an assignment's rubrics; the links
           // carry the ids, which are not derivable from the folder itself.
@@ -297,7 +316,11 @@ function registerRubricDefinition(
         }
 
         const found = await Promise.all(
-          pages.map((page) => fetchRubricDefinition(client, page).catch(() => null)),
+          pages.map((page) =>
+            strict
+              ? fetchRubricDefinition(client, page, true)
+              : fetchRubricDefinition(client, page).catch(() => null),
+          ),
         );
         const rubrics = found.filter((rubric): rubric is RubricDefinition => rubric !== null);
 
@@ -491,6 +514,69 @@ function registerPageLinks(server: McpServer, client: D2LClient, course: CourseR
             links,
           },
         };
+      }),
+  );
+}
+
+function registerGetPage(server: McpServer, client: D2LClient): void {
+  server.registerTool(
+    "get_page",
+    {
+      title: "Read any Learn page",
+      description:
+        "Opens one learn page the signed-in student can see and returns its visible text, " +
+        "links (including onclick handlers, where Brightspace often keeps ids), iframes, " +
+        "forms, and Learn URLs mentioned in scripts. Read-only: one GET on the configured " +
+        "Learn host. It never submits forms. For PDFs and other files use get_file.",
+      inputSchema: z.object({
+        url: z
+          .string()
+          .describe(
+            "A site path starting with / (for example /d2l/lp/rubrics/list.d2l?ou=123) or a full https URL on the configured Learn host.",
+          ),
+        offset: z.number().int().min(0).optional().describe("Character offset into the page text."),
+        max_chars: z
+          .number()
+          .int()
+          .min(1000)
+          .max(60000)
+          .optional()
+          .describe("How much page text to return. Defaults to 20000."),
+      }),
+      outputSchema: getPageOutput,
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
+    async ({ url, offset, max_chars }) =>
+      guardStructured<z.infer<typeof getPageOutput>>(async () => {
+        const page = await readPage(client, url, { offset, maxChars: max_chars });
+        const lines = [
+          `${page.title ?? "(untitled)"} — ${page.url}`,
+          "",
+          page.text,
+          page.textTruncated
+            ? `\n[text ${page.textOffset}–${page.textOffset + page.text.length} of ${page.textLength}; call again with offset ${page.textOffset + page.text.length}]`
+            : "",
+          "",
+          `Links (${page.links.length}):`,
+          ...page.links.map(
+            (link) =>
+              `  ${link.text || "(no text)"}` +
+              (link.href ? ` — ${link.href}` : "") +
+              (link.onclick ? ` — onclick: ${link.onclick}` : ""),
+          ),
+        ];
+        if (page.frames.length) lines.push("", "Frames:", ...page.frames.map((frame) => `  ${frame}`));
+        if (page.forms.length) {
+          lines.push(
+            "",
+            "Forms:",
+            ...page.forms.map(
+              (form) => `  ${form.method.toUpperCase()} ${form.action ?? "(this page)"} [${form.fields.join(", ")}]`,
+            ),
+          );
+        }
+        if (page.scriptUrls.length) lines.push("", "URLs in scripts:", ...page.scriptUrls.map((item) => `  ${item}`));
+        return { text: lines.filter((line) => line !== "").join("\n"), data: page };
       }),
   );
 }
@@ -1318,7 +1404,11 @@ function registerSubmissions(
           lines.push(
             "",
             `Submission ${submission.number} — id ${submission.id}` +
-              (submission.submittedAt ? ` — ${formatDate(submission.submittedAt)}` : ""),
+              (submission.submittedAt
+                ? /^\d{4}-\d{2}-\d{2}T/.test(submission.submittedAt)
+                  ? ` — ${formatDate(submission.submittedAt)}`
+                  : ` — ${submission.submittedAt} (Learn local time)`
+                : ""),
             `  submitted by: ${submission.submittedBy.name}`,
           );
           if (submission.comment) {

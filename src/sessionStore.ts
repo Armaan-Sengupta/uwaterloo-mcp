@@ -8,8 +8,11 @@
  *
  * So a session is written somewhere every instance can read:
  *
+ *   - Redis (Upstash REST), when KV_REST_API_URL / UPSTASH_REDIS_REST_URL and a matching token
+ *     are set. Optional. The value written is the same AES-256-GCM ciphertext as every other backend.
  *   - Vercel Blob, when the project has a store connected (BLOB_READ_WRITE_TOKEN or BLOB_STORE_ID is set).
  *   - A file on disk, on a host with a real filesystem (a laptop, a VPS, Render, Railway…).
+ *     This is the default when Redis and Blob are not configured, including the self-hosted server.
  *   - Nowhere, on a serverless host with neither — the page says so rather than pretending.
  *
  * Alongside the Brightspace cookie the record can hold the WatIAM login typed into /setup and
@@ -28,6 +31,7 @@ import type { Config, PiazzaCredentials, WaterlooCredentials } from "./config.js
 import type { DueDateSnapshot } from "./d2l/dueDateDiff.js";
 
 const BLOB_PATHNAME = "uwaterloo-mcp/learn-session.bin";
+const REDIS_KEY = "uwaterloo-mcp:learn-session";
 const RECORD_VERSION = 1;
 
 /**
@@ -75,9 +79,55 @@ export interface SessionRecord {
   crowdmarkCookie?: string | undefined;
   /** Last snapshot of LEARN assignment/quiz due dates for change detection. */
   dueDateSnapshot?: DueDateSnapshot | undefined;
+  /** Daily Duo SMS request counter (America/Toronto YYYY-MM-DD) to prevent SMS loops. */
+  duoSmsAttempts?: { day: string; count: number } | undefined;
+  /** America/Toronto YYYY-MM-DD on which keep-alive was auto-paused by the SMS daily cap. */
+  duoSmsCappedDay?: string | undefined;
 }
 
-export type StoreKind = "blob" | "file" | "memory";
+const torontoDateFormat = new Intl.DateTimeFormat("en-CA", {
+  timeZone: "America/Toronto",
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+});
+
+/** Calendar date (`YYYY-MM-DD`) in `America/Toronto` for `nowMs`. */
+export function torontoDayKey(nowMs = Date.now()): string {
+  return torontoDateFormat.format(new Date(nowMs));
+}
+
+/** Number of Duo SMS requests already made today (`America/Toronto`). */
+export function getDailySmsAttemptCount(
+  record: Pick<SessionRecord, "duoSmsAttempts"> | null | undefined,
+  nowMs = Date.now(),
+): number {
+  const attempts = record?.duoSmsAttempts;
+  if (!attempts) return 0;
+  return attempts.day === torontoDayKey(nowMs) ? Math.max(0, attempts.count) : 0;
+}
+
+/** True when another Duo SMS request is permitted under the daily cap. */
+export function canRequestDuoSms(
+  record: Pick<SessionRecord, "duoSmsAttempts"> | null | undefined,
+  maxPerDay = 3,
+  nowMs = Date.now(),
+): boolean {
+  if (maxPerDay <= 0) return false;
+  return getDailySmsAttemptCount(record, nowMs) < maxPerDay;
+}
+
+/** Computes the next `{ day, count }` record after requesting one Duo SMS. */
+export function nextDailySmsAttempts(
+  existing: SessionRecord["duoSmsAttempts"] | undefined,
+  nowMs = Date.now(),
+): { day: string; count: number } {
+  const day = torontoDayKey(nowMs);
+  const currentCount = existing?.day === day ? Math.max(0, existing.count) : 0;
+  return { day, count: currentCount + 1 };
+}
+
+export type StoreKind = "redis" | "blob" | "file" | "memory";
 
 interface Backend {
   kind: StoreKind;
@@ -188,7 +238,53 @@ function findBlobToken(env: Record<string, string | undefined>): string | undefi
   return undefined;
 }
 
+/** Upstash REST: POST a command array. The token stays in the Authorization header. */
+function redisBackend(url: string, token: string): Backend {
+  const endpoint = url.replace(/\/+$/, "");
+  async function command(args: string[]): Promise<unknown> {
+    const res = await fetch(endpoint, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify(args),
+      signal: AbortSignal.timeout(10_000),
+    });
+    const body = (await res.json().catch(() => null)) as { result?: unknown; error?: string } | null;
+    if (!res.ok || !body || body.error) {
+      throw new Error(`Redis ${args[0]} failed: ${body?.error ?? `${res.status} ${res.statusText}`}`);
+    }
+    return body.result;
+  }
+  return {
+    kind: "redis",
+    async read() {
+      const value = await command(["GET", REDIS_KEY]);
+      return typeof value === "string" ? Buffer.from(value, "base64") : null;
+    },
+    async write(data) {
+      await command(["SET", REDIS_KEY, data.toString("base64")]);
+    },
+  };
+}
+
+function findRedis(env: Record<string, string | undefined>): { url: string; token: string } | null {
+  const pairs: Array<[string, string]> = [
+    ["KV_REST_API_URL", "KV_REST_API_TOKEN"],
+    ["UPSTASH_REDIS_REST_URL", "UPSTASH_REDIS_REST_TOKEN"],
+  ];
+  for (const [urlSuffix, tokenSuffix] of pairs) {
+    for (const key of Object.keys(env)) {
+      if (!key.endsWith(urlSuffix)) continue;
+      const url = env[key]?.trim();
+      const token = env[key.slice(0, -urlSuffix.length) + tokenSuffix]?.trim();
+      if (url?.startsWith("https://") && token) return { url, token };
+    }
+  }
+  return null;
+}
+
 function chooseBackend(env: Record<string, string | undefined>): Backend {
+  const redis = findRedis(env);
+  if (redis) return redisBackend(redis.url, redis.token);
   const blobToken = findBlobToken(env);
   if (blobToken || env.BLOB_STORE_ID?.trim()) return blobBackend(blobToken);
   // Serverless filesystems are read-only, or private to one short-lived instance — a file
@@ -308,6 +404,11 @@ const stores = new WeakMap<Config, SessionStore>();
 
 export function deriveSessionStoreKey(secret: string): Buffer {
   return keyFor(secret);
+}
+
+/** Which backend a given environment would use. Does not open it. */
+export function sessionBackendKindForEnv(env: Record<string, string | undefined>): StoreKind {
+  return chooseBackend(env).kind;
 }
 
 export function sessionStore(config: Config): SessionStore {
